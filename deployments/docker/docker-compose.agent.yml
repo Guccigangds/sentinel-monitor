@@ -1,0 +1,21 @@
+# Runs an agent in a container, for development and demonstrations. It reports
+# the Docker machine (on Docker Desktop: its Linux VM), not your workstation.
+#   AGENT_TOKEN=snt_... docker compose -f deployments/docker/docker-compose.yml \
+#     -f deployments/docker/docker-compose.agent.yml up -d agent
+services:
+  agent:
+    build:
+      context: ../../agent
+      dockerfile: ../deployments/docker/Dockerfiles/agent.Dockerfile
+      args: { VERSION: "${SENTINEL_VERSION:-0.1.0}" }
+    restart: unless-stopped
+    environment:
+      AGENT_SERVER_URL: http://frontend:8080
+      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN to the token shown when adding the host}
+      AGENT_HOSTNAME: ${AGENT_HOSTNAME:-docker-agent}
+      AGENT_INSTANCE_ID: ${AGENT_INSTANCE_ID:-docker-agent}
+      AGENT_COLLECTION_INTERVAL: ${AGENT_COLLECTION_INTERVAL:-5s}
+    networks: [edge]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

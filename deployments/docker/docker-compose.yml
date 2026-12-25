@@ -1,0 +1,104 @@
+# Complete Sentinel server: `docker compose up --build` from the repository
+# root. No configuration is needed; see .env.example for what can be changed.
+name: sentinel
+
+services:
+  # Generates the database password and encryption key on first start, so that
+  # no default credential exists. Existing secrets are never overwritten.
+  secrets-init:
+    image: alpine:3.24
+    network_mode: none
+    volumes: [secrets:/secrets]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      SENTINEL_ENCRYPTION_KEY: ${SENTINEL_ENCRYPTION_KEY:-}
+    command:
+      - sh
+      - -euc
+      - |
+        cd /secrets
+        if [ ! -s db_password ]; then
+          if [ -n "$$POSTGRES_PASSWORD" ]; then printf %s "$$POSTGRES_PASSWORD"; else head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; fi > .p
+          chmod 0444 .p && mv .p db_password
+        fi
+        if [ ! -s encryption_key ]; then
+          if [ -n "$$SENTINEL_ENCRYPTION_KEY" ]; then printf %s "$$SENTINEL_ENCRYPTION_KEY"; else head -c 32 /dev/urandom | base64 | tr -d '\n'; fi > .k
+          chown 65532 .k && chmod 0400 .k && mv .k encryption_key
+        fi
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    depends_on:
+      secrets-init: { condition: service_completed_successfully }
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_DB: sentinel
+      POSTGRES_PASSWORD_FILE: /secrets/db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - secrets:/secrets:ro
+    networks: [internal] # no published port: reachable by the backend only
+    shm_size: 256m
+    stop_grace_period: 1m
+    healthcheck:
+      # -h: ignore the temporary socket-only server used during initialisation
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U sentinel -d sentinel]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  backend:
+    build:
+      context: ../../backend
+      dockerfile: ../deployments/docker/Dockerfiles/backend.Dockerfile
+      args: { VERSION: "${SENTINEL_VERSION:-0.1.0}" }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      SENTINEL_DB_HOST: postgres
+      SENTINEL_DB_SSLMODE: disable # private Docker network on one machine
+      SENTINEL_DB_PASSWORD_FILE: /secrets/db_password
+      SENTINEL_ENCRYPTION_KEY_FILE: /secrets/encryption_key
+      SENTINEL_TRUSTED_PROXIES: ${SENTINEL_SUBNET:-172.31.250.0/24}
+      # Browsers drop Secure cookies on plain HTTP; the production file enables it.
+      SENTINEL_COOKIE_SECURE: ${SENTINEL_COOKIE_SECURE:-false}
+      SENTINEL_LOG_LEVEL: ${SENTINEL_LOG_LEVEL:-info}
+      SENTINEL_RETENTION_DAYS: ${SENTINEL_RETENTION_DAYS:-7}
+      SENTINEL_HOST_OFFLINE_AFTER: ${SENTINEL_HOST_OFFLINE_AFTER:-45s}
+    volumes: [secrets:/secrets:ro]
+    networks: [internal, edge] # edge: outbound access to Discord
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 20s
+
+  frontend:
+    build:
+      context: ../../frontend
+      dockerfile: ../deployments/docker/Dockerfiles/frontend.Dockerfile
+      additional_contexts: { conf: . }
+    restart: unless-stopped
+    depends_on:
+      backend: { condition: service_healthy }
+    ports:
+      # Local access only by default. Set SENTINEL_BIND=0.0.0.0 to let agents
+      # on other machines connect, ideally behind TLS.
+      - "${SENTINEL_BIND:-127.0.0.1}:${SENTINEL_PORT:-8090}:8080"
+    networks: [edge]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  internal: { internal: true }
+  edge:
+    ipam:
+      config:
+        - subnet: ${SENTINEL_SUBNET:-172.31.250.0/24}
+
+volumes:
+  pgdata:
+  secrets:

@@ -1,0 +1,725 @@
+openapi: 3.1.0
+info:
+  title: Sentinel Observability API
+  version: 0.1.0
+  license: { name: MIT, identifier: MIT }
+  description: |
+    Two audiences use this API. **Browsers** authenticate with a session cookie and must
+    send the `X-CSRF-Token` returned by login with every request that is not a GET.
+    **Agents** authenticate with a bearer token that is valid for one host only.
+
+    All timestamps are RFC 3339 in UTC. Errors always have the shape of `Error`; their
+    `code` is stable, their `message` is meant for people. `429` and `503` carry
+    `Retry-After`. Every operation can additionally answer 400, 401, 403, 429, 500 or
+    503 with an `Error`.
+servers:
+  - url: /
+security:
+  - session: []
+tags:
+  - { name: Health }
+  - { name: Authentication }
+  - { name: Hosts }
+  - { name: Metrics }
+  - { name: Alerts }
+  - { name: Notifications }
+  - { name: Administration }
+  - { name: Agent }
+
+paths:
+  /health:
+    get: &live
+      tags: [Health]
+      summary: The process is running
+      security: []
+      responses: { "200": { description: Alive } }
+  /health/live:
+    get: *live
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: The process can serve requests, including the database
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /api/v1/setup:
+    get:
+      tags: [Authentication]
+      summary: Whether the first administrator still has to be created
+      security: []
+      responses:
+        "200":
+          description: Status
+          content: { application/json: { schema: { type: object, properties: { setup_required: { type: boolean } } } } }
+    post:
+      tags: [Authentication]
+      summary: Create the first administrator. Works once.
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [setup_token, email, display_name, password]
+              properties:
+                setup_token: { type: string, description: From the server log or SENTINEL_SETUP_TOKEN }
+                email: { type: string, format: email }
+                display_name: { type: string, maxLength: 100 }
+                password: { type: string, minLength: 12 }
+      responses:
+        "201": { description: Created }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      summary: Sign in; sets the session cookie
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties: { email: { type: string }, password: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Session" }
+        "401": { $ref: "#/components/responses/Error" }
+  /api/v1/auth/logout:
+    post:
+      tags: [Authentication]
+      summary: End the session on the server
+      responses: { "204": { description: Signed out } }
+  /api/v1/auth/me:
+    get:
+      tags: [Authentication]
+      summary: Current user and CSRF token
+      responses: { "200": { $ref: "#/components/responses/Session" } }
+  /api/v1/auth/profile:
+    put:
+      tags: [Authentication]
+      summary: Change the own display name
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [display_name], properties: { display_name: { type: string, maxLength: 100 } } } } }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { type: object, properties: { user: { $ref: "#/components/schemas/User" } } } } }
+  /api/v1/auth/password:
+    post:
+      tags: [Authentication]
+      summary: Change the own password; ends all other sessions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties: { current_password: { type: string }, new_password: { type: string, minLength: 12 } }
+      responses:
+        "204": { description: Changed }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/events/stream:
+    get:
+      tags: [Metrics]
+      summary: Server-Sent Events telling clients what to refetch
+      description: |
+        Event types: `ready` on connection, then `metrics.updated`, `host.status`, `hosts.changed`
+        and `alert.changed`. Events are hints without readings. Clients refetch, and
+        fall back to polling when the stream is unavailable.
+      responses:
+        "200": { description: Stream, content: { text/event-stream: { schema: { type: string } } } }
+
+  /api/v1/hosts:
+    get:
+      tags: [Hosts]
+      summary: List hosts with their latest readings
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - { name: search, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/HostState" } }
+        - { name: sort, in: query, schema: { enum: [name, hostname, operating_system, status, last_seen_at, created_at, cpu, memory, disk], default: name } }
+        - { name: order, in: query, schema: { enum: [asc, desc], default: asc } }
+      responses:
+        "200":
+          description: Page of hosts
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Page"
+                  - { properties: { items: { type: array, items: { $ref: "#/components/schemas/Host" } } } }
+  /api/v1/hosts/enroll:
+    post:
+      tags: [Hosts]
+      summary: Create a host and its agent token (administrators)
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [display_name], properties: { display_name: { type: string, maxLength: 100 } } } } }
+      responses:
+        "201": { $ref: "#/components/responses/Enrollment" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/hosts/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Hosts]
+      summary: One host
+      responses:
+        "200": { description: Host, content: { application/json: { schema: { $ref: "#/components/schemas/Host" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Hosts]
+      summary: Remove a host with its metrics, alerts and token (administrators)
+      responses: { "204": { description: Removed } }
+  /api/v1/hosts/{id}/status:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Hosts]
+      summary: Status and last contact only
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { $ref: "#/components/schemas/HostState" }
+                  last_seen_at: { type: [string, "null"], format: date-time }
+  /api/v1/hosts/{id}/metrics:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Hosts]
+      summary: Range query for one host; parameters as in /metrics/query
+      parameters: &range
+        - { name: metric, in: query, required: true, schema: { type: string } }
+        - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: step, in: query, description: "Bucket in seconds; chosen automatically when omitted. At most 1500 buckets.", schema: { type: integer, minimum: 1 } }
+        - { name: agg, in: query, description: "Gauges: avg (default), min, max, sum. Counters: rate only.", schema: { $ref: "#/components/schemas/Aggregation" } }
+        - { name: group_by, in: query, schema: { enum: [series, host, none], default: series } }
+        - { name: attr, in: query, style: deepObject, explode: true, description: "Attribute filter, e.g. attr[cpu]=total", schema: { type: object, additionalProperties: { type: string } } }
+      responses: { "200": { $ref: "#/components/responses/QueryResult" } }
+  /api/v1/hosts/{id}/agent/rotate:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Hosts]
+      summary: Replace the agent token; the old one stops working at once (administrators)
+      responses: { "200": { $ref: "#/components/responses/Enrollment" } }
+  /api/v1/hosts/{id}/agent/revoke:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Hosts]
+      summary: Revoke the agent token, keeping the host (administrators)
+      responses: { "204": { description: Revoked } }
+
+  /api/v1/metrics/catalog:
+    get:
+      tags: [Metrics]
+      summary: Every metric the server accepts
+      responses:
+        "200":
+          description: Catalogue
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/MetricDefinition" } } } } } }
+  /api/v1/metrics/query:
+    get:
+      tags: [Metrics]
+      summary: Range query across hosts
+      description: |
+        Range at most 31 days, output at most 200 series. With `group_by` host or none and
+        no attribute filter, the metric's `default_filter` applies, so that per-core and
+        total CPU are never mixed. Buckets without samples are absent, not zero.
+      parameters: *range
+      responses: { "200": { $ref: "#/components/responses/QueryResult" } }
+  /api/v1/metrics/hosts/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    get:
+      tags: [Metrics]
+      summary: Latest sample of every series of a host
+      responses:
+        "200":
+          description: Samples
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        metric: { type: string }
+                        type: { enum: [gauge, counter] }
+                        unit: { type: string }
+                        attributes: { $ref: "#/components/schemas/Attributes" }
+                        value: { type: number }
+                        timestamp: { type: string, format: date-time }
+  /api/v1/metrics/summary:
+    get:
+      tags: [Metrics]
+      summary: Figures for the overview tiles; averages cover online hosts and are null without data
+      responses: { "200": { description: Summary, content: { application/json: { schema: { $ref: "#/components/schemas/Summary" } } } } }
+  /api/v1/metrics/availability:
+    get:
+      tags: [Metrics]
+      summary: Hosts reporting compared with hosts registered, over time
+      parameters:
+        - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Counts per bucket
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  start: { type: string, format: date-time }
+                  end: { type: string, format: date-time }
+                  step_seconds: { type: integer }
+                  points:
+                    type: array
+                    items: { type: object, properties: { t: { type: string, format: date-time }, reporting: { type: integer }, total: { type: integer } } }
+
+  /api/v1/alerts:
+    get:
+      tags: [Alerts]
+      summary: Active alerts; same parameters and result as /alerts/events
+      responses: { "200": { $ref: "#/components/responses/AlertEvents" } }
+  /api/v1/alerts/events:
+    get:
+      tags: [Alerts]
+      summary: Alert history, newest first
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+        - { name: status, in: query, schema: { enum: [firing, resolved] } }
+        - { name: severity, in: query, schema: { $ref: "#/components/schemas/Severity" } }
+        - { name: host_id, in: query, schema: { type: string, format: uuid } }
+        - { name: start, in: query, description: Alerts active at or after this time, schema: { type: string, format: date-time } }
+        - { name: end, in: query, schema: { type: string, format: date-time } }
+      responses: { "200": { $ref: "#/components/responses/AlertEvents" } }
+  /api/v1/alerts/events/{id}/acknowledge:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Alerts]
+      summary: Record that somebody is dealing with an active alert (administrators)
+      responses:
+        "200": { description: Event, content: { application/json: { schema: { $ref: "#/components/schemas/AlertEvent" } } } }
+  /api/v1/alerts/rules:
+    get:
+      tags: [Alerts]
+      summary: All rules with their current state
+      responses:
+        "200":
+          description: Rules
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/AlertRule" } } } } } }
+    post:
+      tags: [Alerts]
+      summary: Create a rule (administrators)
+      requestBody: { $ref: "#/components/requestBodies/AlertRule" }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/AlertRule" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/alerts/rules/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    put:
+      tags: [Alerts]
+      summary: Replace a rule (administrators). Closes its active alerts.
+      requestBody: { $ref: "#/components/requestBodies/AlertRule" }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/AlertRule" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Alerts]
+      summary: Delete a rule (administrators). Its history is kept.
+      responses: { "204": { description: Deleted } }
+
+  /api/v1/notifications/channels:
+    get:
+      tags: [Notifications]
+      summary: Channels without their webhook URLs (administrators)
+      responses:
+        "200":
+          description: Channels
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Channel" } } } } } }
+    post:
+      tags: [Notifications]
+      summary: Create a channel (administrators)
+      requestBody: { $ref: "#/components/requestBodies/Channel" }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/notifications/channels/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    put:
+      tags: [Notifications]
+      summary: Change a channel; an empty webhook_url keeps the stored one (administrators)
+      requestBody: { $ref: "#/components/requestBodies/Channel" }
+      responses:
+        "200": { description: Saved, content: { application/json: { schema: { $ref: "#/components/schemas/Channel" } } } }
+    delete:
+      tags: [Notifications]
+      summary: Delete a channel and its queued messages (administrators)
+      responses: { "204": { description: Deleted } }
+  /api/v1/notifications/channels/{id}/test:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    post:
+      tags: [Notifications]
+      summary: Send a test message now (administrators)
+      responses:
+        "204": { description: Delivered }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /api/v1/settings/retention:
+    get:
+      tags: [Administration]
+      summary: How long samples are kept
+      responses: { "200": { $ref: "#/components/responses/Retention" } }
+    put:
+      tags: [Administration]
+      summary: Change retention (administrators). Lowering it deletes data.
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [raw_days], properties: { raw_days: { type: integer, minimum: 1, maximum: 365 } } } } }
+      responses: { "200": { $ref: "#/components/responses/Retention" } }
+  /api/v1/system/info:
+    get:
+      tags: [Administration]
+      summary: Version, database size and effective timing settings
+      responses: { "200": { description: Information, content: { application/json: { schema: { type: object } } } } }
+  /api/v1/users:
+    get:
+      tags: [Administration]
+      summary: List users (administrators)
+      responses:
+        "200":
+          description: Users
+          content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/User" } } } } } }
+    post:
+      tags: [Administration]
+      summary: Create a user (administrators)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, display_name, password, role]
+              properties:
+                email: { type: string, format: email }
+                display_name: { type: string }
+                password: { type: string, minLength: 12 }
+                role: { $ref: "#/components/schemas/Role" }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/users/{id}:
+    parameters: [{ $ref: "#/components/parameters/id" }]
+    delete:
+      tags: [Administration]
+      summary: Delete a user and their sessions (administrators; not oneself)
+      responses: { "204": { description: Deleted } }
+  /api/v1/audit-logs:
+    get:
+      tags: [Administration]
+      summary: Security-relevant actions, newest first (administrators)
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/page_size"
+      responses: { "200": { description: Page of entries, content: { application/json: { schema: { $ref: "#/components/schemas/Page" } } } } }
+
+  /api/v1/agent/register:
+    post:
+      tags: [Agent]
+      summary: Describe the machine; repeated on every agent start
+      security: [{ agent: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [machine_id, hostname, operating_system, architecture, agent_version]
+              properties:
+                machine_id: { type: string, maxLength: 128 }
+                hostname: { type: string }
+                operating_system: { type: string }
+                platform_version: { type: string }
+                architecture: { type: string }
+                cpu_cores: { type: integer }
+                agent_version: { type: string }
+                boot_time: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Registered
+          content: { application/json: { schema: { type: object, properties: { host_id: { type: string, format: uuid } } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/agent/heartbeat:
+    post:
+      tags: [Agent]
+      summary: Signal that the agent is alive without sending metrics
+      security: [{ agent: [] }]
+      responses: { "200": { description: Recorded } }
+  /api/v1/agent/metrics:
+    post:
+      tags: [Agent]
+      summary: Store one collection cycle
+      description: |
+        Repeating a batch is safe: a sample is identified by series and `collected_at`.
+        Invalid samples are reported individually while the valid ones are stored.
+      security: [{ agent: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [host_id, collected_at, metrics]
+              properties:
+                host_id: { type: string, format: uuid }
+                agent_version: { type: string }
+                collected_at: { type: string, format: date-time, description: "At most 1 h old and 2 min ahead" }
+                metrics:
+                  type: array
+                  maxItems: 1000
+                  items:
+                    type: object
+                    required: [name, type, value, unit]
+                    properties:
+                      name: { type: string }
+                      type: { enum: [gauge, counter] }
+                      value: { type: number }
+                      unit: { type: string }
+                      attributes: { $ref: "#/components/schemas/Attributes" }
+      responses:
+        "200":
+          description: Processed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean }
+                  accepted: { type: integer }
+                  rejected: { type: integer }
+                  duplicates: { type: integer }
+                  server_time: { type: string, format: date-time }
+                  errors: { type: array, items: { type: object, properties: { index: { type: integer }, name: { type: string }, reason: { type: string } } } }
+        "413": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: __Host-sentinel_session, description: "sentinel_session when cookies are not marked Secure" }
+    agent: { type: http, scheme: bearer }
+  parameters:
+    id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    page_size: { name: page_size, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+  requestBodies:
+    AlertRule: { content: { application/json: { schema: { $ref: "#/components/schemas/AlertRuleInput" } } } }
+    Channel:
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name, type]
+            properties:
+              name: { type: string }
+              type: { enum: [discord] }
+              webhook_url: { type: string, writeOnly: true }
+              notify_host_status: { type: boolean }
+              enabled: { type: boolean }
+  responses:
+    Error: { description: Error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Session:
+      description: Session
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              user: { $ref: "#/components/schemas/User" }
+              csrf_token: { type: string }
+              expires_at: { type: string, format: date-time }
+    Enrollment:
+      description: The token is returned only here
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              host_id: { type: string, format: uuid }
+              display_name: { type: string }
+              agent_token: { type: string }
+              token_prefix: { type: string }
+    QueryResult: { description: Series, content: { application/json: { schema: { $ref: "#/components/schemas/QueryResult" } } } }
+    Retention:
+      description: Retention
+      content: { application/json: { schema: { type: object, properties: { raw_days: { type: integer } } } } }
+    AlertEvents:
+      description: Page of events
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Page"
+              - { properties: { items: { type: array, items: { $ref: "#/components/schemas/AlertEvent" } } } }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            fields: { type: object, additionalProperties: { type: string } }
+            request_id: { type: string }
+    Page:
+      type: object
+      properties:
+        items: { type: array, items: {} }
+        pagination: { type: object, properties: { page: { type: integer }, page_size: { type: integer }, total: { type: integer } } }
+    Attributes: { type: object, additionalProperties: { type: string } }
+    Role: { enum: [admin, viewer] }
+    HostState: { enum: [pending, online, offline] }
+    Severity: { enum: [info, warning, critical] }
+    Operator: { enum: [gt, gte, lt, lte, eq] }
+    Aggregation: { enum: [avg, min, max, sum, rate] }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        display_name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        created_at: { type: string, format: date-time }
+        last_login_at: { type: [string, "null"], format: date-time }
+    Host:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        display_name: { type: string }
+        hostname: { type: string }
+        operating_system: { type: string }
+        platform_version: { type: string }
+        architecture: { type: string }
+        cpu_cores: { type: integer }
+        agent_version: { type: string }
+        boot_time: { type: [string, "null"], format: date-time }
+        status: { $ref: "#/components/schemas/HostState" }
+        last_seen_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        cpu_percent: { type: [number, "null"] }
+        memory_percent: { type: [number, "null"] }
+        disk_percent: { type: [number, "null"], description: Fullest filesystem }
+        agent_status: { enum: [active, revoked] }
+        agent_token_prefix: { type: string }
+        firing_alerts: { type: integer }
+    MetricDefinition:
+      type: object
+      properties:
+        name: { type: string }
+        type: { enum: [gauge, counter] }
+        unit: { type: string }
+        description: { type: string }
+        attributes: { type: object, description: Allowed values per attribute; an empty list accepts any, additionalProperties: { type: array, items: { type: string } } }
+        default_filter: { $ref: "#/components/schemas/Attributes" }
+        alert_only: { type: boolean }
+        alertable: { type: boolean }
+    QueryResult:
+      type: object
+      properties:
+        metric: { type: string }
+        unit: { type: string }
+        aggregation: { $ref: "#/components/schemas/Aggregation" }
+        group_by: { enum: [series, host, none] }
+        start: { type: string, format: date-time }
+        end: { type: string, format: date-time }
+        step_seconds: { type: integer }
+        series:
+          type: array
+          items:
+            type: object
+            properties:
+              host_id: { type: [string, "null"] }
+              host_name: { type: string }
+              attributes: { $ref: "#/components/schemas/Attributes" }
+              points: { type: array, items: { type: object, properties: { t: { type: string, format: date-time, description: Start of the bucket }, v: { type: number } } } }
+              stats: { type: object, description: Computed from the returned points, properties: { current: { type: number }, min: { type: number }, max: { type: number }, avg: { type: number } } }
+    Summary:
+      type: object
+      properties:
+        hosts_total: { type: integer }
+        hosts_online: { type: integer }
+        hosts_offline: { type: integer }
+        hosts_pending: { type: integer }
+        active_alerts: { type: integer }
+        alerts_by_severity: { type: object, additionalProperties: { type: integer } }
+        avg_cpu_percent: { type: [number, "null"] }
+        avg_memory_percent: { type: [number, "null"] }
+        disk_total_bytes: { type: [number, "null"] }
+        disk_used_bytes: { type: [number, "null"] }
+        network_receive_bytes_per_second: { type: [number, "null"] }
+        network_transmit_bytes_per_second: { type: [number, "null"] }
+        server_time: { type: string, format: date-time }
+    AlertRuleInput:
+      type: object
+      required: [name, metric_name, condition_operator, threshold, evaluation_window_seconds, severity, enabled]
+      properties:
+        name: { type: string, maxLength: 100 }
+        description: { type: string, maxLength: 1000 }
+        metric_name: { type: string, description: A metric whose catalogue entry is alertable }
+        condition_operator: { $ref: "#/components/schemas/Operator" }
+        threshold: { type: number }
+        evaluation_window_seconds: { type: integer, minimum: 0, maximum: 3600 }
+        severity: { $ref: "#/components/schemas/Severity" }
+        enabled: { type: boolean }
+        host_id: { type: [string, "null"], description: null applies the rule to every host }
+    AlertRule:
+      allOf:
+        - $ref: "#/components/schemas/AlertRuleInput"
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            created_at: { type: string, format: date-time }
+            updated_at: { type: string, format: date-time }
+            firing_count: { type: integer }
+            pending_count: { type: integer }
+    AlertEvent:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        alert_rule_id: { type: [string, "null"], description: null once the rule is deleted }
+        host_id: { type: string, format: uuid }
+        host_name: { type: string }
+        rule_name: { type: string }
+        metric_name: { type: string }
+        condition_operator: { $ref: "#/components/schemas/Operator" }
+        severity: { $ref: "#/components/schemas/Severity" }
+        attributes: { $ref: "#/components/schemas/Attributes" }
+        status: { enum: [firing, resolved] }
+        observed_value: { type: number }
+        threshold_value: { type: number }
+        started_at: { type: string, format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
+        resolution_reason: { enum: ["", recovered, rule_changed, rule_disabled, rule_deleted] }
+        last_evaluated_at: { type: string, format: date-time }
+        acknowledged_at: { type: [string, "null"], format: date-time }
+        acknowledged_by: { type: [string, "null"] }
+    Channel:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        type: { enum: [discord] }
+        notify_host_status: { type: boolean }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        last_delivery_status: { enum: [pending, sent, failed, null] }
+        last_delivery_error: { type: [string, "null"] }
+        last_delivery_at: { type: [string, "null"], format: date-time }

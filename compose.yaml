@@ -1,0 +1,5 @@
+# Lets `docker compose up --build` work from the repository root.
+name: sentinel
+include:
+  - path: deployments/docker/docker-compose.yml
+    project_directory: deployments/docker

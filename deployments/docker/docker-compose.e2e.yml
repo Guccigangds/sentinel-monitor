@@ -1,0 +1,10 @@
+# Test overrides used by scripts/e2e.mjs and scripts/bench.mjs. Never use in
+# production: it permits plain-HTTP webhooks to a local test receiver.
+services:
+  backend:
+    environment:
+      SENTINEL_WEBHOOK_INSECURE_HOSTS: host.docker.internal:${E2E_WEBHOOK_PORT:-19099}
+      SENTINEL_ALERT_INTERVAL: 2s
+      SENTINEL_HOST_OFFLINE_AFTER: ${E2E_OFFLINE_AFTER:-10s}
+      SENTINEL_AGENT_RATE: ${E2E_AGENT_RATE:-10}
+    extra_hosts: ["host.docker.internal:host-gateway"]

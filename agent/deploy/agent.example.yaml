@@ -1,0 +1,13 @@
+# Optional configuration file: sentinel-agent --config agent.yaml
+# Environment variables (AGENT_SERVER_URL, ...) take precedence.
+server_url: https://sentinel.example.com
+token_file: /etc/sentinel-agent/token
+collection_interval: 5s
+request_timeout: 10s
+log_level: info
+buffer_size: 360 # batches kept while the server is unreachable
+per_core_cpu: true
+# hostname: web-01
+# ca_file: /etc/sentinel-agent/ca.pem
+# exclude_interfaces: '^(lo|veth.*|docker\d*|tailscale\d*)$'
+# exclude_mounts: '^/mnt/backup$'

@@ -1,0 +1,30 @@
+[Unit]
+Description=Sentinel monitoring agent
+Documentation=https://github.com/Guccigangds/sentinel-monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sentinel-agent
+# AGENT_SERVER_URL and other settings, without the token.
+EnvironmentFile=/etc/sentinel-agent/agent.env
+# systemd reads the root-only token file and shows it to this service alone.
+LoadCredential=token:/etc/sentinel-agent/token
+Environment=AGENT_TOKEN_FILE=%d/token
+Restart=always
+RestartSec=5
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Not ProtectHome=yes: that would hide /home and its disk usage.
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
